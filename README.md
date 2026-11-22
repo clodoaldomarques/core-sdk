@@ -13,8 +13,8 @@ The SDK provides components for:
 - AWS configuration
 - Amazon SNS
 - Amazon SQS
-- Structured logging
-- OpenTelemetry
+- Structured logging (Zap and OpenTelemetry/slog)
+- OpenTelemetry instrumentation and lifecycle
 - Distributed tracing
 - Environment configuration
 - Expression evaluation
@@ -27,30 +27,33 @@ The project follows a modular package-oriented structure, exposing reusable comp
 ```text
 core-sdk/
 ├── internal/
-│   └── request/
-│       └── service.go
+│   └── request/            # x-cid / x-tenant / x-caller headers and request context
 ├── pkg/
-│   ├── aws/
-|   │    ├── sns/
-│   |    └── sqs/
-│   ├── commons/
-│   ├── env/
-│   ├── expression/
-│   ├── logger/
+│   ├── aws/                # shared config and credentials (config.go, interfaces.go)
+│   │   ├── sns/            # config, publisher, Event
+│   │   └── sqs/            # config, producer, consumer, Message
+│   ├── commons/            # DecimalMap SQL driver helpers
+│   ├── env/                # environment variable names and getters
+│   ├── expression/         # decimal expression evaluation
 │   ├── otel/
-│   |    ├── logger/
-│   |    ├── meter/
-│   |    └── tracer/ 
+│   │   ├── echo/           # HTTP server metrics middleware
+│   │   ├── httpclient/     # outgoing request trace-context injection
+│   │   ├── logger/         # slog/otelslog bridge and logging middleware
+│   │   ├── meter/          # OTLP meter provider and resource
+│   │   └── tracer/         # OTLP tracer provider, spans and middleware
 │   └── zap/
+│       └── logger/         # Zap logger and logging middleware
 ├── go.mod
 └── go.sum
 ```
+
+Anything under `internal/` cannot be imported by consumer services; `pkg/` is the supported public surface.
 
 ## Components
 
 ### AWS
 
-Provides common AWS configuration and credential handling based on the AWS SDK for Go v2.
+Provides common AWS configuration and credential handling based on the AWS SDK for Go v2. `pkg/aws.NewCustomConfig` loads a config with a fixed region, base endpoint and static credentials; `NewCustomCredentials` returns a cached provider that fails when either key is empty.
 
 The configuration abstraction supports:
 
@@ -59,13 +62,13 @@ The configuration abstraction supports:
 - Access Key ID
 - Secret Access Key
 
-Custom endpoints also make the package suitable for local development environments using AWS-compatible services.
+Custom endpoints also make the package suitable for local development environments using AWS-compatible services (for example LocalStack).
 
 ### Amazon SNS
 
 Provides a reusable publisher abstraction for publishing application events to Amazon SNS topics.
 
-The publisher encapsulates AWS SDK interaction and standardizes event publication across services.
+`Event` carries an ID, type, payload and timestamp, and `ToMessage()` serializes it to JSON. `Publisher.Emit` publishes to the configured topic; `Publisher.Health` checks topic attributes.
 
 ### Amazon SQS
 
@@ -82,66 +85,72 @@ The consumer supports:
 - Receive-count based retry handling
 - Structured logging
 
-The publisher supports both individual and batch message publishing.
+The producer exposes `Send` for a single message and `SendBatch` for up to 10 messages per call. Both producer and consumer provide `Health()` checks against the queue.
+
+`NewConsumer` takes its queue, DLQ URL and receive-count limit from the `Config` interface; functional options (`WithMaxMessages`, `WithWaitTime`, `WithVisibilityTimeout`, `WithWorkers`, `WithDLQ`) override those values. `Start()` blocks until its context is cancelled.
 
 #### SQS Consumer Architecture
 
 ```text
-                 ┌──────────────┐
-                 │   SQS Queue  │
-                 └──────┬───────┘
-                        │
-                  Long Polling
-                        │
-                 ┌──────▼───────┐
-                 │ SQS Consumer │
-                 └──────┬───────┘
-                        │
-              ┌─────────┼─────────┐
-              │         │         │
-          ┌───▼───┐ ┌──▼────┐ ┌──▼────┐
-          │Worker │ │Worker │ │Worker │
-          │  #1   │ │  #2   │ │  #N   │
-          └───┬───┘ └──┬────┘ └──┬────┘
-              │         │         │
-              └─────────┼─────────┘
-                        │
+                  ┌──────────────┐
+                  │   SQS Queue  │
+                  └──────┬───────┘
+                         │
+                   Long Polling
+                         │
+                  ┌──────▼───────┐
+                  │ SQS Consumer │
+                  └──────┬───────┘
+                         │
+               ┌─────────┼─────────┐
+               │         │         │
+           ┌───▼───┐ ┌──▼────┐ ┌──▼────┐
+           │Worker │ │Worker │ │Worker │
+           │  #1   │ │  #2   │ │  #N   │
+           └───┬───┘ └──┬────┘ └──┬────┘
+               │         │         │
+               └─────────┼─────────┘
+                         │
                   Message Handler
-                        │
-                 ┌──────▼───────┐
-                 │   Success?   │
-                 └──────┬───────┘
-                    ┌───┴───┐
-                   YES      NO
-                    │        │
-                 Delete    Retry
-                              │
-                       Max attempts?
-                         ┌────┴────┐
-                        NO         YES
-                        │           │
-                      Retry        DLQ
+                         │
+                  ┌──────▼───────┐
+                  │   Success?   │
+                  └──────┬───────┘
+                     ┌───┴───┐
+                    YES      NO
+                     │        │
+                  Delete    Retry
+                               │
+                        Max attempts?
+                          ┌────┴────┐
+                         NO         YES
+                         │           │
+                       Retry        DLQ
 ```
+
+A failed handler does not delete the message or move it to the DLQ immediately. The message becomes visible again after the visibility timeout, and the retry decision uses the SQS `ApproximateReceiveCount` attribute.
 
 The consumer implements concurrent message processing using Go goroutines while providing configurable retry and failure handling.
 
 ### Structured Logging
 
-Provides a centralized logging abstraction based on Uber Zap.
+There are two independent logging stacks; both expose `Info`, `Warn`, `Error`, `Fatal` and a `Fields` map, so check the import path:
 
-Structured fields can be attached to application logs to improve diagnostics and correlation across distributed services.
+- `pkg/zap/logger` — JSON logs via Uber Zap, installed as the global Zap logger at import time. Its Echo middleware logs method, path, status, duration, query and path params, with optional request/response body capture and configurable skip paths (`/health/live` and `/health/ready` by default).
+- `pkg/otel/logger` — logs via `log/slog` bridged to OpenTelemetry logs (`otelslog`). Call `InitLogger(ctx, otlpUrl)` before using its helpers: the underlying `slog.Logger` is only assigned there. It provides a similar Echo middleware without health-path skipping.
+
+Both middlewares can read and restore the request body for POST/PUT/PATCH. See "Known Trade-offs" for redaction status.
 
 ### OpenTelemetry
 
-Provides initialization and lifecycle management for OpenTelemetry tracing and metrics.
+`otel.Start(ctx)` initializes the global tracer and meter providers using OTLP/gRPC exporters, applies W3C trace context + baggage propagation, and starts runtime metrics collection with a 15-second interval. `otel.Shutdown(ctx)` shuts down both providers. Call `Shutdown` with a context that outlives in-flight telemetry.
 
-The SDK supports OTLP-based telemetry export and provides common configuration for:
+Instrumentation packages:
 
-- Trace provider
-- Meter provider
-- Trace context propagation
-- Batch span processing
-- Periodic metric collection
+- `pkg/otel/echo` — server middleware emitting `http.server.requests.total` and `http.server.responses.total` counters, skipping `/health/live` and `/health/ready` by default. Use `InterceptorWithConfig` to change counts or skip paths.
+- `pkg/otel/httpclient` — `Client()` / `Transport` inject the active trace context into outgoing request headers.
+- `pkg/otel/tracer` — provider setup, span helpers and an Echo middleware that extracts the incoming trace context and attaches the request context.
+- `pkg/otel/logger` — OTel log bridge described above; `otel.Start` does not initialize it.
 
 ### Distributed Tracing
 
@@ -157,11 +166,19 @@ It supports:
 - Correlation identifiers
 - Integration between tracing and structured logging
 
-Application context such as correlation and organization identifiers can be associated with spans.
+Application context such as correlation and organization identifiers can be associated with spans. The Echo middleware in `pkg/otel/tracer` extracts `traceparent`/`tracestate` and populates the internal request context from `x-cid`, `x-tenant` and `x-caller` headers.
+
+### Environment Configuration
+
+`pkg/env` defines constants for the supported environment variable names (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME`, `OTEL_SERVICE_VERSION`, `ENV`) and `GetString` / `GetInt` helpers with defaults. There is no `.env` file loading; variables must be present in the process environment. Values used by `otel`, `tracer` and `otel/logger` are captured at package initialization, so set them before the process imports those packages.
+
+### Common Utilities
+
+`pkg/commons.DecimalMap` is a `map[string]decimal.Decimal` implementing `driver.Valuer` and `sql.Scanner` by storing JSON. Importing this package also sets `decimal.MarshalJSONWithoutQuotes = true` globally, which changes how `shopspring/decimal` values are marshalled throughout the process.
 
 ### Expression Evaluation
 
-Provides a reusable abstraction for evaluating expressions dynamically using the `expr` library, including error handling and tests.
+Provides decimal-safe expression evaluation using the `expr` library. `Calculate(expression, amounts, fees)` exposes `Amounts` and `Fees` maps plus a `Sum` helper, and overrides `+`, `-`, `*` and `/` to operate on `decimal.Decimal` rather than float64. Compile and runtime failures return the typed errors `ErrInvalidExpression` and `ErrCalculateExpression`.
 
 ## Design Goals
 
@@ -185,27 +202,18 @@ The project was created around the following principles:
 | OpenTelemetry | Metrics and distributed tracing |
 | OTLP | Telemetry export |
 | Zap | Structured logging |
+| slog / otelslog | OpenTelemetry log bridge |
 | Echo | HTTP-related infrastructure |
 | expr | Expression evaluation |
+| shopspring/decimal | Exact decimal arithmetic |
+| UUID | Event identifiers |
 | Testify | Testing |
-
-## Project Structure
-
-### `internal/`
-
-Contains implementation details that should not be imported directly by external packages.
-
-### `pkg/`
-
-Contains reusable packages intended to be consumed by backend services.
-
-Each package focuses on a specific infrastructure concern, such as AWS, messaging, logging or observability.
 
 ## Getting Started
 
 ### Requirements
 
-- Go 1.26+
+- Go 1.26.1+ (as declared in `go.mod`)
 
 ### Clone
 
@@ -224,6 +232,12 @@ go mod download
 
 ```bash
 go test ./...
+```
+
+Only `pkg/expression` currently has tests; they are table-driven, use Testify, and need no AWS, database or other external services. To run a focused check:
+
+```bash
+go test ./pkg/expression/ -run TestCalculate
 ```
 
 ### Run tests with race detection
@@ -254,6 +268,14 @@ When a message is moved manually to a Dead Letter Queue, publishing to the DLQ a
 If publishing succeeds but deletion fails, the original message may be processed again.
 
 This is a distributed-systems trade-off and highlights the importance of idempotent message processing and explicit delivery-semantics decisions.
+
+### SQS batch publishing
+
+`Publisher.SendBatch` forwards at most 10 entries to the AWS SDK and silently drops any entries beyond the first 10. Callers that need larger batches must split them.
+
+### Logging middleware redaction
+
+The `RedactFields` option in both logging middlewares is currently a placeholder: request and response bodies are returned unchanged. Do not rely on it to protect sensitive data. Header filtering still masks `Authorization`.
 
 ## Project Status
 
