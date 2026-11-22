@@ -13,6 +13,7 @@ Go library (`github.com/clodoaldomarques/core-sdk`), not an application. No `mai
 
 - `pkg/` is the public API consumed by other services; `internal/request` is private to this module (holds `x-cid`/`x-tenant`/`x-caller` header and context helpers) and is imported by `pkg/otel/tracer`.
 - README documents the package tree and components. When adding a package, update its Architecture section too.
+- `docs/` holds as-built EARS specs. On behavior changes, update the affected spec and `docs/matriz-rastreabilidade.md` in the same commit (format rules in `docs/convencoes-ears.md`).
 - Only `pkg/expression` has tests (`expression_test.go`, table-driven, testify). Tests are offline — no AWS, DB, or external services needed.
 
 ## Gotchas that change how you edit
