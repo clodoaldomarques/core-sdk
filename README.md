@@ -29,6 +29,7 @@ core-sdk/
 ├── internal/
 │   └── request/            # x-cid / x-tenant / x-caller headers and request context
 ├── pkg/
+│   ├── auth/               # trusted-header / tenant isolation middleware
 │   ├── aws/                # shared config and credentials (config.go, interfaces.go)
 │   │   ├── sns/            # config, publisher, Event
 │   │   └── sqs/            # config, producer, consumer, Message
@@ -50,6 +51,10 @@ core-sdk/
 Anything under `internal/` cannot be imported by consumer services; `pkg/` is the supported public surface.
 
 ## Components
+
+### Authentication and Tenant Isolation
+
+`pkg/auth` provides an Echo middleware for defense in depth behind an API gateway. It does not validate tokens: the gateway (Kong, Traefik, Envoy, ...) remains responsible for JWT/OIDC and is the only entry point. The middleware enforces that the trusted `x-tenant` header is present (401) and, when `TenantParam` is set, that it matches the tenant in the route (403), preventing cross-tenant access (BOLA/IDOR). `SkipPaths` covers health checks and unauthenticated adapters such as MCP; `AllowMissingTenant` exists only for gradual rollouts. Use `InterceptorWithConfig` to set the scoped param (for example `orgID` in `balances-api`) and the skip paths.
 
 ### AWS
 
@@ -234,10 +239,11 @@ go mod download
 go test ./...
 ```
 
-Only `pkg/expression` currently has tests; they are table-driven, use Testify, and need no AWS, database or other external services. To run a focused check:
+`pkg/expression` and `pkg/auth` currently have tests; they are table-driven, use Testify, and need no AWS, database or other external services. To run a focused check:
 
 ```bash
 go test ./pkg/expression/ -run TestCalculate
+go test ./pkg/auth/
 ```
 
 ### Run tests with race detection
