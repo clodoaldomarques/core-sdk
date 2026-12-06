@@ -54,7 +54,7 @@ Anything under `internal/` cannot be imported by consumer services; `pkg/` is th
 
 ### Authentication and Tenant Isolation
 
-`pkg/auth` provides an Echo middleware for defense in depth behind an API gateway. It does not validate tokens: the gateway (Kong, Traefik, Envoy, ...) remains responsible for JWT/OIDC and is the only entry point. The middleware enforces that the trusted `x-tenant` header is present (401) and, when `TenantParam` is set, that it matches the tenant in the route (403), preventing cross-tenant access (BOLA/IDOR). `SkipPaths` covers health checks and unauthenticated adapters such as MCP; `AllowMissingTenant` exists only for gradual rollouts. Use `InterceptorWithConfig` to set the scoped param (for example `orgID` in `balances-api`) and the skip paths.
+`pkg/auth` provides an Echo middleware for defense in depth behind an API gateway. It does not validate tokens: the gateway (Kong, Traefik, Envoy, ...) remains responsible for JWT/OIDC and is the only entry point. The middleware enforces that the trusted `x-tenant` header is present (401), that `TenantParam` matches the tenant in the route when set (403), and that `TenantBodyField` matches the tenant when the request body carries that top-level JSON field (403), preventing cross-tenant access (BOLA/IDOR). The body is restored after inspection, and bodies above `MaxBodySize` are left for the handler to bind. `SkipPaths` covers health checks and unauthenticated adapters such as MCP; `AllowMissingTenant` exists only for gradual rollouts. Use `InterceptorWithConfig` to set the scoped param (for example `orgID` in `balances-api`) and the skip paths.
 
 ### AWS
 
